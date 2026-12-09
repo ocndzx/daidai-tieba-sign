@@ -50,6 +50,7 @@ SIGN_FORUM_URL = "http://c.tieba.baidu.com/c/c/forum/sign"
 SIGN_FORUMS_URL = "http://c.tieba.baidu.com/c/c/forum/sign_add"      # 一键签到
 SIGN_GROWTH_URL = "http://tieba.baidu.com/sign/add"                  # 成长值签到
 USER_INFO_URL = "http://tieba.baidu.com/dc/common/tbs"               # 登录态校验（同 tbs）
+USER_PROFILE_URL = "https://tieba.baidu.com/mo/q/getuserinfo"        # 用户信息兜底接口
 
 SIGN_KEY = "tiebaclient!!!"
 
@@ -184,7 +185,36 @@ def get_nickname(session, bduss):
                 return str(j["user_name"])
     except Exception:  # noqa: BLE001
         pass
+    # 兜底：getuserinfo 接口
+    try:
+        r = session.get(USER_PROFILE_URL, timeout=15)
+        j = r.json()
+        for key in ("name", "name_show", "uname", "user_name", "user", "nickname"):
+            if isinstance(j.get(key), str) and j[key].strip():
+                return j[key].strip()
+    except Exception:  # noqa: BLE001
+        pass
     return ""
+
+
+def get_remark(name):
+    """从面板环境变量备注读取昵称（零额外请求）。失败返回空。"""
+    try:
+        base = os.environ.get("DAIDAI_API_BASE", "").rstrip("/")
+        token = os.environ.get("DAIDAI_TOKEN", "").strip()
+        if not base or not token:
+            return ""
+        url = base + "/envs/by-name?name=" + urllib.parse.quote(name)
+        req = urllib.request.Request(url, headers={"Authorization": "Bearer " + token})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        # 兼容多种返回结构：直接 dict / {"data": ...} / {"code":0,"data":...}
+        item = data
+        if isinstance(data, dict) and "data" in data and isinstance(data["data"], dict):
+            item = data["data"]
+        return str(item.get("remarks") or "").strip()
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 # ---------------------------------------------------------------------------
@@ -269,9 +299,14 @@ class TiebaSigner:
         return r
 
     def run(self, skip_set, delay, max_retry):
-        """执行单个账号的完整签到，返回统计字典。"""
-        stats = {"success": 0, "already": 0, "failed": 0, "skipped": 0,
-                 "rank": None, "nickname": "", "error": None}
+        """执行单个账号的完整签到，返回统计字典（含逐吧明细）。"""
+        stats = {
+            "success": 0, "already": 0, "failed": 0, "skipped": 0,
+            "rank": None, "nickname": "", "error": None,
+            "best_forum": None, "best_level": 0,        # 最高等级吧
+            "cont_sign": None, "total_sign": None,      # 连续/累计签到
+            "details": [],                              # 逐吧明细
+        }
 
         tbs = self._get_tbs()
 
@@ -279,8 +314,7 @@ class TiebaSigner:
         self._sign_growth()
 
         # 2) 一键签到
-        all_res = self._sign_forums_all(tbs)
-        all_ok = bool(all_res and str(all_res.get("error_code", "")) == "0")
+        self._sign_forums_all(tbs)
 
         # 3) 逐个补签
         forums = self._get_favorite()
@@ -288,52 +322,107 @@ class TiebaSigner:
             stats["error"] = "未获取到关注贴吧（可能未关注或登录异常）"
             return stats
 
+        total = len(forums)
+
+        # 先确定最高等级吧（按等级从高到低排序）
+        def _level(f):
+            try:
+                return int(f.get("level_id") or 0)
+            except (TypeError, ValueError):
+                return 0
+        for f in forums:
+            lv = _level(f)
+            if lv > stats["best_level"]:
+                stats["best_level"] = lv
+                stats["best_forum"] = f.get("name", "")
+
         for idx, forum in enumerate(forums, 1):
             name = forum.get("name", "")
-            fid = forum.get("id", "")
+            level = _level(forum)
             # 屏蔽名单
             if name in skip_set:
                 stats["skipped"] += 1
-                log("  ⏭️  [%d/%d] %s —— 已屏蔽跳过" % (idx, len(forums), name))
+                stats["details"].append((idx, name, level, "skip", ""))
+                log("  ⏭️  [%d/%d] %s —— 已屏蔽跳过" % (idx, total, name))
                 continue
             # 固定延时
             if idx > 1:
                 time.sleep(delay)
-            # 若一键签到已成功覆盖，尝试判断是否已签（先试探性签到，接口会返回已签状态）
+
             res = self._sign_forum(tbs, forum)
             code = str(res.get("error_code", ""))
+            info = res.get("user_info", {}) if isinstance(res, dict) else {}
+
+            def _note_user_info():
+                """记录连续/累计签到天数（取接口返回的数字）。"""
+                cs = info.get("cont_sign_num") or info.get("cout_cont_sing_num")
+                ts = info.get("total_sign_num") or info.get("cout_total_sing_num")
+                if cs and stats["cont_sign"] is None:
+                    try:
+                        stats["cont_sign"] = int(cs)
+                    except (TypeError, ValueError):
+                        pass
+                if ts and stats["total_sign"] is None:
+                    try:
+                        stats["total_sign"] = int(ts)
+                    except (TypeError, ValueError):
+                        pass
+
             if code == "0":
                 stats["success"] += 1
-                rank = res.get("user_info", {}).get("user_sign_rank")
-                if rank:
-                    stats["rank"] = rank
-                log("  ✅  [%d/%d] %s —— 签到成功" % (idx, len(forums), name))
+                rank = info.get("user_sign_rank")
+                if rank and stats["rank"] is None:
+                    try:
+                        stats["rank"] = int(rank)
+                    except (TypeError, ValueError):
+                        pass
+                _note_user_info()
+                stats["details"].append((idx, name, level, "success", ""))
+                log("  ✅  [%d/%d] %s —— 签到成功" % (idx, total, name))
             elif code == "160002":
                 stats["already"] += 1
-                log("  ☑️  [%d/%d] %s —— 今日已签" % (idx, len(forums), name))
+                stats["details"].append((idx, name, level, "already", ""))
+                log("  ☑️  [%d/%d] %s —— 今日已签" % (idx, total, name))
             elif code == "340006":
                 stats["skipped"] += 1
-                log("  🚫  [%d/%d] %s —— 贴吧被屏蔽" % (idx, len(forums), name))
+                stats["details"].append((idx, name, level, "skip", ""))
+                log("  🚫  [%d/%d] %s —— 贴吧被屏蔽" % (idx, total, name))
             else:
-                # 失败重试
                 ok = False
+                last_retry = 0
                 for retry in range(1, max_retry + 1):
                     time.sleep(delay)
                     res2 = self._sign_forum(tbs, forum)
                     code2 = str(res2.get("error_code", ""))
+                    info2 = res2.get("user_info", {}) if isinstance(res2, dict) else {}
                     if code2 == "0":
                         stats["success"] += 1
-                        log("  ✅  [%d/%d] %s —— 第%d次重试成功" % (idx, len(forums), name, retry))
+                        if not stats.get("cont_sign"):
+                            cs = info2.get("cont_sign_num") or info2.get("cout_cont_sing_num")
+                            ts = info2.get("total_sign_num") or info2.get("cout_total_sing_num")
+                            try:
+                                stats["cont_sign"] = int(cs) if cs else stats["cont_sign"]
+                            except (TypeError, ValueError):
+                                pass
+                            try:
+                                stats["total_sign"] = int(ts) if ts else stats["total_sign"]
+                            except (TypeError, ValueError):
+                                pass
+                        stats["details"].append((idx, name, level, "success", "第 %d 次重试成功" % retry))
+                        log("  ✅  [%d/%d] %s —— 第%d次重试成功" % (idx, total, name, retry))
                         ok = True
                         break
                     elif code2 == "160002":
                         stats["already"] += 1
-                        log("  ☑️  [%d/%d] %s —— 今日已签" % (idx, len(forums), name))
+                        stats["details"].append((idx, name, level, "already", ""))
+                        log("  ☑️  [%d/%d] %s —— 今日已签" % (idx, total, name))
                         ok = True
                         break
+                    last_retry = retry
                 if not ok:
                     stats["failed"] += 1
-                    log("  ❌  [%d/%d] %s —— 签到失败" % (idx, len(forums), name))
+                    stats["details"].append((idx, name, level, "failed", "重试 %d 次仍失败" % last_retry))
+                    log("  ❌  [%d/%d] %s —— 签到失败" % (idx, total, name))
         return stats
 
 
@@ -354,6 +443,132 @@ def scan_accounts():
     return accounts
 
 
+# ---------------------------------------------------------------------------
+# 报告构造
+# ---------------------------------------------------------------------------
+_SEP = "━" * 22
+
+_STATUS_ICON = {
+    "success": "✅",
+    "already": "☑️",
+    "skip": "⏭️",
+    "failed": "❌",
+}
+
+_STATUS_TEXT = {
+    "success": "签到成功",
+    "already": "今日已签",
+    "skip": "已屏蔽跳过",
+    "failed": "失败",
+}
+
+
+def build_report(total_summary):
+    """根据每个账号的统计构造最终通知文本，返回 (report, title)。"""
+    lines = []
+
+    normal = 0
+    abnormal = 0
+    for _, _, _, stats in total_summary:
+        if stats and not stats.get("error"):
+            normal += 1
+        else:
+            abnormal += 1
+
+    if normal == 0 and abnormal > 0:
+        title = "❌ 贴吧签到全部失败 · 请检查"
+    elif abnormal > 0:
+        title = "⚠️ 贴吧签到完成 · %d 正常 %d 异常" % (normal, abnormal)
+    else:
+        title = "✅ 贴吧签到完成 · %d/%d 账号正常" % (normal, normal + abnormal)
+
+    lines.append(title)
+    lines.append("")
+
+    # 全局合计
+    g_follow = g_success = g_already = g_failed = g_skip = 0
+
+    for name, bduss, nick, stats in total_summary:
+        lines.append(_SEP)
+
+        if not stats or stats.get("error"):
+            lines.append("👤 %s （%s）" % (nick or "账号", name))
+            lines.append("   ⚠️ 账号处理失败：%s" % stats.get("error", "未知"))
+            lines.append("")
+            continue
+
+        follow = len(stats.get("details", []))
+        success = stats["success"]
+        already = stats["already"]
+        failed = stats["failed"]
+        skipped = stats["skipped"]
+
+        g_follow += follow
+        g_success += success
+        g_already += already
+        g_failed += failed
+        g_skip += skipped
+
+        # 账号档案
+        lines.append("👤 %s （%s）" % (nick or "账号", name))
+        stat_parts = ["关注 %d 吧" % follow]
+        if success:
+            stat_parts.append("✅ 新签 %d" % success)
+        if already:
+            stat_parts.append("☑️ 已签 %d" % already)
+        if skipped:
+            stat_parts.append("⏭️ 屏蔽 %d" % skipped)
+        if failed:
+            stat_parts.append("❌ 失败 %d" % failed)
+        lines.append("   " + " ｜ ".join(stat_parts))
+
+        # 成就行
+        ach = []
+        if stats.get("best_forum"):
+            ach.append("🎖️ 最高等级 %s Lv%d" % (stats["best_forum"], stats["best_level"]))
+        if stats.get("cont_sign") is not None:
+            ach.append("🔥 连续 %d 天" % stats["cont_sign"])
+        if stats.get("total_sign") is not None:
+            ach.append("📅 累计 %d 天" % stats["total_sign"])
+        if ach:
+            lines.append("   " + "   ".join(ach))
+            lines.append("")
+
+        # 逐吧明细（按等级从高到低排序）
+        details = sorted(stats.get("details", []), key=lambda d: -d[2])
+        for idx, fname, level, code, note in details:
+            icon = _STATUS_ICON.get(code, "•")
+            lv = " Lv%d" % level if level else ""
+            text = _STATUS_TEXT.get(code, code)
+            if note:
+                text = note if code == "success" else "%s（%s）" % (text, note)
+            lines.append("   %s [%d/%d] %s%s —— %s" % (icon, idx, follow, fname, lv, text))
+
+        lines.append("")
+
+    # 汇总
+    lines.append(_SEP)
+    total_parts = ["关注 %d" % g_follow]
+    if g_success:
+        total_parts.append("新签 %d" % g_success)
+    if g_already:
+        total_parts.append("已签 %d" % g_already)
+    if g_failed:
+        total_parts.append("失败 %d" % g_failed)
+    if g_skip:
+        total_parts.append("屏蔽 %d" % g_skip)
+    if abnormal:
+        total_parts.append("异常 %d" % abnormal)
+    lines.append("📊 合计：" + " · ".join(total_parts))
+
+    if normal == 0 and abnormal > 0:
+        lines.append("共 %d 个账号均未签到成功，请及时更新 Cookie" % abnormal)
+
+    lines.append("🕐 " + time.strftime("%Y-%m-%d %H:%M:%S"))
+
+    return "\n".join(lines), title
+
+
 def main():
     log("=" * 56)
     log("🤖 百度贴吧自动签到 · 呆呆面板专用")
@@ -372,6 +587,8 @@ def main():
     accounts = scan_accounts()
     if not accounts:
         log("⚠️  未发现任何账号变量（Ocn_BaiDuCookie__0 起），请先在面板环境变量中配置。")
+        push("⚠️ 贴吧签到异常 · 未检测到账号",
+             "面板中未发现 Ocn_BaiDuCookie__0 变量，\n请先在「环境变量」中配置账号后重试。")
         return
 
     log("👥 检测到 %d 个账号，开始串行处理\n" % len(accounts))
@@ -413,31 +630,20 @@ def main():
             total_summary.append((name, bduss, None, {"error": str(e)}))
             continue
 
-        # 尝试补充昵称到统计
-        if not stats.get("nickname"):
+        # 确定用户名：优先读环境变量备注（持久化昵称），其次调接口兜底
+        nickname = get_remark(name)
+        if not nickname:
             s = requests.Session()
             s.headers.update(HEADERS)
             s.cookies.set("BDUSS", bduss)
-            stats["nickname"] = get_nickname(s, bduss) or ""
-        total_summary.append((name, bduss, stats.get("nickname", ""), stats))
+            nickname = get_nickname(s, bduss) or ""
+        stats["nickname"] = nickname
+        total_summary.append((name, bduss, nickname, stats))
 
-    # 汇总推送
-    lines = []
-    lines.append("📊 百度贴吧签到报告")
-    lines.append("")
-    for name, bduss, nick, stats in total_summary:
-        if stats and not stats.get("error"):
-            lines.append("👤 %s（%s）" % (nick or "账号", name))
-            lines.append("   ✅ 成功 %d · ☑️ 已签 %d · ❌ 失败 %d · ⏭️ 跳过/屏蔽 %d" % (
-                stats["success"], stats["already"], stats["failed"], stats["skipped"]))
-        else:
-            lines.append("👤 %s —— ⚠️ 处理失败：%s" % (name, (stats or {}).get("error", "未知")))
-        lines.append("")
-    lines.append("🕐 " + time.strftime("%Y-%m-%d %H:%M:%S"))
-
-    report = "\n".join(lines)
+    # 构造报告
+    report, title = build_report(total_summary)
     log("\n" + report)
-    push("百度贴吧签到报告", report)
+    push(title, report)
 
 
 if __name__ == "__main__":
