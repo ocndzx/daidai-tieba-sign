@@ -12,7 +12,6 @@
   3. 逐个补签（sign_forum，失败自动重试）
 - 📌 **屏蔽名单**：`TIEBA_SKIP` 逗号分隔，命中贴吧跳过
 - 🔔 **每次运行推送结果**：复用面板通知 helper，零配置，支持面板已有的全部通知渠道
-- 🔐 **两种 Open API 鉴权**：面板内任务零配置（自动注入令牌）；面板外可用 AppKey/AppSecret 换令牌
 - 🧩 **仅依赖 `requests`**，无重库，内存/CPU 占用极低
 
 ## 📦 部署（订阅拉取）
@@ -35,25 +34,6 @@
 
 > 以下变量由呆呆面板**执行任务时自动注入**，无需手动配置：
 > `DAIDAI_API_BASE`、`DAIDAI_TOKEN`、`DAIDAI_NOTIFY_URL`、`DAIDAI_NOTIFY_TOKEN`
-
-## 🔐 面板 Open API 鉴权（两种方式，脚本自动选择）
-
-| 场景 | 需要配置的变量 | 说明 |
-| --- | --- | --- |
-| **面板内定时任务运行**（推荐，零配置） | 无需配置 | 面板自动注入 `DAIDAI_TOKEN`，脚本直接使用 |
-| **面板外 / 本地 / 第三方长期对接** | `DAIDAI_APP_KEY` + `DAIDAI_APP_SECRET`（+ `DAIDAI_API_BASE` 手动填） | 脚本用 AppKey/Secret 调 `POST /api/v1/open-api/token` 换取 `access_token`（24h 有效，进程内缓存），再走 Bearer 鉴权 |
-
-**如何获取 App Key / App Secret**：面板 **系统设置 → Open API** 新建一个应用，勾选 `envs`（读写环境变量）和 `notifications`（发通知）权限，记下 `app_key` 与 `app_secret`（**密钥只显示一次**）。
-
-外部场景下，环境变量这样配：
-
-| 变量名 | 必填 | 说明 |
-| --- | --- | --- |
-| `DAIDAI_APP_KEY` | ✅ | Open API 应用的 app_key |
-| `DAIDAI_APP_SECRET` | ✅ | Open API 应用的 app_secret |
-| `DAIDAI_API_BASE` | ✅ | 面板 API 根地址，如 `http://127.0.0.1:5700/api/v1`（面板内会自动注入，无需填） |
-
-> ⚠️ **签名说明**：呆呆面板的 Open API **不做复杂签名**，而是「AppKey/Secret 换 token → Bearer 鉴权」两步走。`app_secret` 不能直接当 Bearer 令牌用，脚本内部已正确实现换令牌流程。请勿把 `app_secret` 提交到公开仓库。
 
 ### 首次使用（Cookie 自动转 BDUSS）
 
@@ -96,16 +76,6 @@ python3 tieba_sign.py
 
 本地无 `DAIDAI_API_BASE`/`DAIDAI_TOKEN` 时，脚本会跳过「回写环境变量」步骤，仅打印签到结果（不影响签到本身）。
 
-本地想测试「AppKey/Secret 回写」时：
-
-```bash
-export DAIDAI_API_BASE="http://127.0.0.1:5700/api/v1"
-export DAIDAI_APP_KEY="你的app_key"
-export DAIDAI_APP_SECRET="你的app_secret"
-export Ocn_BaiDuCookie__0="你的BDUSS或完整Cookie"
-python3 tieba_sign.py
-```
-
 ## 📝 获取 BDUSS
 
 1. 浏览器登录 [百度贴吧](https://tieba.baidu.com)
@@ -117,7 +87,7 @@ python3 tieba_sign.py
 ## ❓ 常见问题
 
 - **提示「BDUSS 失效」**：重新获取 BDUSS 更新到环境变量即可
-- **回写环境变量失败**：① 面板内跑任务时确认面板版本支持 Open API；② 面板外运行时确认已配 `DAIDAI_API_BASE` + `DAIDAI_APP_KEY` + `DAIDAI_APP_SECRET`，且应用勾选了 `envs` 权限
+- **回写环境变量失败**：确认面板版本 ≥ 支持 Open API 的版本，且脚本是通过「定时任务」运行（只有任务执行时才会注入 `DAIDAI_API_BASE`/`DAIDAI_TOKEN`）
 - **通知没收到**：检查面板「通知渠道」是否已配置并设为默认推送
 
 ## 📄 License
