@@ -27,11 +27,6 @@
   DAIDAI_TOKEN         面板 Bearer 令牌（任务运行时自动注入）
   DAIDAI_NOTIFY_URL    通知 helper 用
   DAIDAI_NOTIFY_TOKEN  通知 helper 用
-
-  （以下为「外部/长期对接」场景可选，仅当 DAIDAI_TOKEN 未注入时使用：）
-  DAIDAI_APP_KEY       Open API 应用的 app_key（系统设置 → Open API 新建应用获取）
-  DAIDAI_APP_SECRET    Open API 应用的 app_secret（同上，仅显示一次）
-  DAIDAI_API_BASE      若在面板外运行且未注入地址，可手动填，如 http://127.0.0.1:5700/api/v1
 """
 
 import os
@@ -109,54 +104,12 @@ def encode_data(data):
 
 
 # ---------------------------------------------------------------------------
-# 面板 Open API（令牌自动获取：优先任务注入的 DAIDAI_TOKEN，回退 AppKey/Secret 换令牌）
+# 面板 Open API（使用面板任务运行时自动注入的 DAIDAI_API_BASE + DAIDAI_TOKEN）
 # ---------------------------------------------------------------------------
-_token_cache = {"token": None}
-
-
-def _panel_token():
-    """获取面板 Bearer 令牌。
-
-    优先使用任务运行时面板自动注入的 DAIDAI_TOKEN；
-    若未注入，则用 DAIDAI_APP_KEY / DAIDAI_APP_SECRET 调 /open-api/token 换取
-    应用令牌（24 小时有效，进程内缓存避免重复请求）。
-    """
-    token = os.environ.get("DAIDAI_TOKEN", "").strip()
-    if token:
-        return token
-    cached = _token_cache.get("token")
-    if cached:
-        return cached
-    base = os.environ.get("DAIDAI_API_BASE", "").rstrip("/")
-    app_key = os.environ.get("DAIDAI_APP_KEY", "").strip()
-    app_secret = os.environ.get("DAIDAI_APP_SECRET", "").strip()
-    if not base or not app_key or not app_secret:
-        return None
-    payload = {"app_key": app_key, "app_secret": app_secret}
-    data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        base + "/open-api/token", data=data, method="POST",
-        headers={"Content-Type": "application/json"},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            j = json.loads(resp.read().decode("utf-8"))
-    except Exception as e:  # noqa: BLE001
-        log("[面板API] 换取 access_token 失败: %s" % e)
-        return None
-    access_token = j.get("access_token") or j.get("token") or j.get("data", {}).get("access_token")
-    if access_token:
-        _token_cache["token"] = access_token
-    return access_token
-
-
 def panel_api(method, path, payload=None):
-    """调用呆呆面板 Open API。
-
-    鉴权顺序：任务注入的 DAIDAI_TOKEN 优先；否则用 AppKey/Secret 换 token。
-    """
+    """调用呆呆面板 Open API。令牌由面板在执行任务时自动注入。"""
     base = os.environ.get("DAIDAI_API_BASE", "").rstrip("/")
-    token = _panel_token()
+    token = os.environ.get("DAIDAI_TOKEN", "").strip()
     if not base or not token:
         return None
     url = base + path
