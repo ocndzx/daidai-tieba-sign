@@ -13,14 +13,14 @@
   3. 逐个补签（sign_forum，失败自动重试）
 - 📌 **屏蔽名单**：`Ocn__Tieba_Skip` 逗号分隔，命中贴吧跳过
 - 🔔 **多渠道结果推送**：脚本自建 webhook 推送，配了哪个推哪个、互不影响、全部同时推送，支持 **6 种渠道**（见下文）
-- 🧩 **仅依赖 `requests`**，无重库，内存/CPU 占用极低
+- 🧩 **轻量依赖**：仅 `requests`（贴吧签到请求）+ 标准库 `urllib`（面板 API 与通知推送），无第三方重库，内存/CPU 占用极低
 
 ## 📦 部署（订阅拉取）
 
 1. 打开呆呆面板 → **订阅管理** → 添加本仓库地址
 2. 白名单填 `tieba_sign`（或留空拉全部）
 3. 点击 **拉取** → **立即拉取**
-4. 到 **依赖管理** 确认 `requests` 已安装（面板 Alpine 镜像通常自带，缺了装一下）
+4. 到 **依赖管理** 确认 `requests` 已安装（若缺失则手动添加）
 
 ## ⚙️ 环境变量配置
 
@@ -59,7 +59,7 @@
 
 ### 首次使用（Cookie 自动转 BDUSS）
 
-第一次把账号填成**完整 Cookie**（从浏览器 F12 → Application → Cookies → 复制整段 Cookie 字符串），脚本第一次运行时：
+第一次把账号填成**完整 Cookie**（获取方式见下文「获取 BDUSS」），脚本第一次运行时：
 
 1. 自动提取出 `BDUSS`
 2. 调登录接口拿到你的**贴吧昵称**
@@ -108,6 +108,8 @@ python3 tieba_sign.py
 2. 按 `F12` → `Application`（应用）→ `Cookies` → `https://tieba.baidu.com`
 3. 找到 `BDUSS`，复制其 `Value`
 
+> 若要填**完整 Cookie**（而非单个 BDUSS），可在控制台（Console）执行 `document.cookie`，复制整串结果；脚本会自动从中提取 BDUSS。
+
 > ⚠️ **BDUSS 等同于登录凭证**，请勿提交到公开仓库、勿发给他人。本脚本所有凭证只存于你的呆呆面板环境变量中。
 
 ## ❓ 常见问题
@@ -119,4 +121,4 @@ python3 tieba_sign.py
 
 ## 📄 License
 
-MIT
+MIT（详见仓库根目录 `LICENSE` 文件）
