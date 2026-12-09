@@ -5,7 +5,7 @@
 =====================================
 
 功能：
-  1. 自动扫描环境变量 Ocn_BaiDuCookie__0 / __1 / __2 ... 直到不存在为止（多账号，串行处理）
+  1. 自动扫描环境变量 Ocn_BaiDuCookie__0 / __1 ... 直到不存在为止（多账号，串行处理）
   2. 智能识别变量值：完整 Cookie 或纯 BDUSS
        - 若是完整 Cookie，自动提取 BDUSS -> 调登录接口取昵称 -> 通过呆呆面板 Open API
          把该变量「覆盖为 BDUSS 值」并在「备注 remarks」写入昵称
@@ -13,7 +13,7 @@
        - 成长值签到（sign_growth）
        - 一键签到（sign_forums）
        - 逐个补签（sign_forum，失败自动重试）
-  4. 每次运行都推送结果（复用呆呆面板通知 helper，零配置，支持面板所有渠道）
+  4. 每次运行都通过钉钉机器人 webhook 推送结果（环境变量配置）
 
 设计目标：占用最低（仅 requests 标准库内建会话）、跑完即退、日志仅标准输出。
 
@@ -22,11 +22,11 @@
   TIEBA_SKIP           要屏蔽不签的贴吧名，逗号分隔，如 "吧1,吧2"
   TIEBA_DELAY          每个贴吧之间的固定延时（秒），默认 2
   TIEBA_MAX_RETRY      单吧签到失败的最大重试次数，默认 3
+  Ocn_Dingtalk_Webhook 钉钉机器人 webhook 地址（必填，用于推送结果）
+  Ocn_Dingtalk_Secret  钉钉机器人加签密钥（可选，若机器人开启了「加签」安全设置）
   （以下由呆呆面板自动注入，无需手动配置：）
   DAIDAI_API_BASE      面板 API 根地址
   DAIDAI_TOKEN         面板 Bearer 令牌（任务运行时自动注入）
-  DAIDAI_NOTIFY_URL    通知 helper 用
-  DAIDAI_NOTIFY_TOKEN  通知 helper 用
 """
 
 import os
@@ -35,6 +35,8 @@ import sys
 import time
 import json
 import random
+import hmac
+import base64
 import hashlib
 import urllib.parse
 import urllib.request
@@ -72,13 +74,6 @@ SIGN_DATA = {
     "model": "MI+5",
     "net_type": "1",
 }
-
-# 通知 helper 是否可用（面板会自动把 notify.py 放进 PYTHONPATH）
-try:
-    from notify import send as _panel_send  # noqa: E402
-    _HAS_PANEL_NOTIFY = True
-except ImportError:
-    _HAS_PANEL_NOTIFY = False
 
 # ---------------------------------------------------------------------------
 # 工具函数
@@ -137,16 +132,62 @@ def upsert_env(name, value, remarks=None):
 
 
 # ---------------------------------------------------------------------------
-# 通知（优先面板 helper，失败回退 HTTP 直调）
+# 通知（钉钉机器人 webhook 推送）
 # ---------------------------------------------------------------------------
+def _dingtalk_sign(secret):
+    """钉钉加签：timestamp + secret 做 HMAC-SHA256，base64 后 urlencode。
+
+    注意：secret 必须与钉钉机器人「安全设置 -> 加签」页面的密钥完全一致，
+    不能多出空格、换行等不可见字符。
+    """
+    timestamp = str(round(time.time() * 1000))
+    string_to_sign = "{}\n{}".format(timestamp, secret)
+    hmac_code = hmac.new(
+        secret.encode("utf-8"), string_to_sign.encode("utf-8"), hashlib.sha256
+    ).digest()
+    sign = urllib.parse.quote_plus(base64.b64encode(hmac_code))
+    return timestamp, sign
+
+
 def push(title, content):
-    if _HAS_PANEL_NOTIFY:
-        try:
-            _panel_send(title, content)
-            return
-        except Exception as e:  # noqa: BLE001
-            log("[通知] helper 发送失败: %s，回退 HTTP 直调" % e)
-    panel_api("POST", "/notifications/send", {"title": title, "content": content})
+    """通过钉钉机器人 webhook 推送通知（环境变量配置）。"""
+    webhook = os.environ.get("Ocn_Dingtalk_Webhook", "").strip()
+    # 彻底清除密钥里可能混入的空格、换行、制表符等不可见字符
+    secret = "".join(os.environ.get("Ocn_Dingtalk_Secret", "").split())
+    if not webhook:
+        log("[通知] 📢 未配置 Ocn_Dingtalk_Webhook，跳过钉钉推送")
+        return
+
+    url = webhook
+    # 若配置了加签密钥，拼上 timestamp 和 sign 参数
+    if secret:
+        timestamp, sign = _dingtalk_sign(secret)
+        url = webhook + ("&" if "?" in webhook else "?") + \
+              "timestamp=%s&sign=%s" % (timestamp, sign)
+
+    # 钉钉 markdown 单个 \n 不换行，需把所有连续换行统一成 \n\n 实现逐行换行
+    text = re.sub(r"\n+", "\n\n", content)
+    payload = {
+        "msgtype": "markdown",
+        "markdown": {
+            "title": title,
+            "text": "### %s\n\n%s" % (title, text),
+        },
+    }
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url, data=data, method="POST",
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            result = json.loads(resp.read().decode("utf-8"))
+            if result.get("errcode") == 0:
+                log("[通知] 📢 钉钉推送成功")
+            else:
+                log("[通知] 📢 钉钉推送失败: %s" % result)
+    except Exception as e:  # noqa: BLE001
+        log("[通知] 📢 钉钉推送异常: %s" % e)
 
 
 # ---------------------------------------------------------------------------
@@ -221,9 +262,8 @@ def get_remark(name):
 # 贴吧签到核心
 # ---------------------------------------------------------------------------
 class TiebaSigner:
-    def __init__(self, bduss, index=1):
+    def __init__(self, bduss):
         self.bduss = bduss
-        self.index = index
         self.session = requests.Session()
         self.session.headers.update(HEADERS)
         self.session.cookies.set("BDUSS", bduss)
@@ -302,7 +342,7 @@ class TiebaSigner:
         """执行单个账号的完整签到，返回统计字典（含逐吧明细）。"""
         stats = {
             "success": 0, "already": 0, "failed": 0, "skipped": 0,
-            "rank": None, "nickname": "", "error": None,
+            "error": None,
             "best_forum": None, "best_level": 0,        # 最高等级吧
             "cont_sign": None, "total_sign": None,      # 连续/累计签到
             "details": [],                              # 逐吧明细
@@ -370,19 +410,13 @@ class TiebaSigner:
 
             if code == "0":
                 stats["success"] += 1
-                rank = info.get("user_sign_rank")
-                if rank and stats["rank"] is None:
-                    try:
-                        stats["rank"] = int(rank)
-                    except (TypeError, ValueError):
-                        pass
                 _note_user_info()
                 stats["details"].append((idx, name, level, "success", ""))
                 log("  ✅  [%d/%d] %s —— 签到成功" % (idx, total, name))
             elif code == "160002":
                 stats["already"] += 1
                 stats["details"].append((idx, name, level, "already", ""))
-                log("  ✅  [%d/%d] %s —— 今日已签" % (idx, total, name))
+                log("  📌  [%d/%d] %s —— 今日已签" % (idx, total, name))
             elif code == "340006":
                 stats["skipped"] += 1
                 stats["details"].append((idx, name, level, "skip", ""))
@@ -415,7 +449,7 @@ class TiebaSigner:
                     elif code2 == "160002":
                         stats["already"] += 1
                         stats["details"].append((idx, name, level, "already", ""))
-                        log("  ✅  [%d/%d] %s —— 今日已签" % (idx, total, name))
+                        log("  📌  [%d/%d] %s —— 今日已签" % (idx, total, name))
                         ok = True
                         break
                     last_retry = retry
@@ -430,7 +464,7 @@ class TiebaSigner:
 # 主流程
 # ---------------------------------------------------------------------------
 def scan_accounts():
-    """自动扫描 Ocn_BaiDuCookie__N 直到不存在，返回 [(变量名, 原始值)]。"""
+    """自动扫描 Ocn_BaiDuCookie__0 / __1 ... 直到不存在，返回 [(变量名, 原始值)]。"""
     accounts = []
     i = 0
     while True:
@@ -451,7 +485,7 @@ _IND = "   "  # 三个半角空格缩进
 
 _STATUS_ICON = {
     "success": "✅",
-    "already": "☑️",
+    "already": "📌",
     "skip": "⏭️",
     "failed": "❌",
 }
@@ -511,15 +545,13 @@ def build_report(total_summary):
 
         # 账号档案
         lines.append("👤 %s （%s）" % (nick or "账号", name))
-        stat_parts = ["关注 %d 吧" % follow]
-        if success:
-            stat_parts.append("✅ 新签 %d" % success)
-        if already:
-            stat_parts.append("☑️ 已签 %d" % already)
-        if skipped:
-            stat_parts.append("⏭️ 屏蔽 %d" % skipped)
-        if failed:
-            stat_parts.append("❌ 失败 %d" % failed)
+        stat_parts = [
+            "🔔关注 %d" % follow,
+            "✅ 新签 %d" % success,
+            "📌 已签 %d" % already,
+            "⏭️ 跳过 %d" % skipped,
+            "❌ 失败 %d" % failed,
+        ]
         lines.append(_IND + " ｜ ".join(stat_parts))
 
         # 成就行
@@ -548,15 +580,13 @@ def build_report(total_summary):
 
     # 汇总
     lines.append(_SEP)
-    total_parts = ["关注 %d" % g_follow]
-    if g_success:
-        total_parts.append("新签 %d" % g_success)
-    if g_already:
-        total_parts.append("已签 %d" % g_already)
-    if g_failed:
-        total_parts.append("失败 %d" % g_failed)
-    if g_skip:
-        total_parts.append("屏蔽 %d" % g_skip)
+    total_parts = [
+        "关注 %d" % g_follow,
+        "新签 %d" % g_success,
+        "已签 %d" % g_already,
+        "跳过 %d" % g_skip,
+        "失败 %d" % g_failed,
+    ]
     if abnormal:
         total_parts.append("异常 %d" % abnormal)
     lines.append("📊 合计：" + " · ".join(total_parts))
@@ -618,7 +648,7 @@ def main():
             else:
                 log("  ⚠️  回写环境变量失败（DAIDAI_API_BASE/TOKEN 未注入？），本次仍用内存中的 BDUSS 继续签到")
 
-        signer = TiebaSigner(bduss, len(total_summary) + 1)
+        signer = TiebaSigner(bduss)
         try:
             stats = signer.run(skip_set, delay, max_retry)
         except RuntimeError as e:
@@ -638,13 +668,12 @@ def main():
             s.cookies.set("BDUSS", bduss)
             nickname = get_nickname(s, bduss) or ""
         if not nickname:
-            # 尾号：Ocn_BaiDuCookie__0 -> 账号1，便于多账号时区分
+            # 尾号：Ocn_BaiDuCookie__0 -> 账号0，序号与变量名一致（不 +1）
             suffix = name.rsplit("__", 1)[-1]
             if suffix.isdigit():
-                nickname = "账号%d" % (int(suffix) + 1)
+                nickname = "账号%d" % int(suffix)
             else:
                 nickname = name
-        stats["nickname"] = nickname
         total_summary.append((name, bduss, nickname, stats))
 
     # 构造报告
