@@ -447,6 +447,7 @@ def scan_accounts():
 # 报告构造
 # ---------------------------------------------------------------------------
 _SEP = "━" * 22
+_IND = "\u3000"  # 全角空格缩进（任何通知渠道都不会被吃掉，视觉上等于 1 个全角字符宽）
 
 _STATUS_ICON = {
     "success": "✅",
@@ -493,7 +494,7 @@ def build_report(total_summary):
 
         if not stats or stats.get("error"):
             lines.append("👤 %s （%s）" % (nick or "账号", name))
-            lines.append("   ⚠️ 账号处理失败：%s" % stats.get("error", "未知"))
+            lines.append(_IND + "⚠️ 账号处理失败：%s" % stats.get("error", "未知"))
             lines.append("")
             continue
 
@@ -520,7 +521,7 @@ def build_report(total_summary):
             stat_parts.append("⏭️ 屏蔽 %d" % skipped)
         if failed:
             stat_parts.append("❌ 失败 %d" % failed)
-        lines.append("   " + " ｜ ".join(stat_parts))
+        lines.append(_IND + " ｜ ".join(stat_parts))
 
         # 成就行
         ach = []
@@ -531,18 +532,18 @@ def build_report(total_summary):
         if stats.get("total_sign") is not None:
             ach.append("📅 累计 %d 天" % stats["total_sign"])
         if ach:
-            lines.append("   " + "   ".join(ach))
+            lines.append(_IND + "   ".join(ach))
             lines.append("")
 
-        # 逐吧明细（按等级从高到低排序）
+        # 逐吧明细（按等级从高到低排序，重新连续编号）
         details = sorted(stats.get("details", []), key=lambda d: -d[2])
-        for idx, fname, level, code, note in details:
+        for new_idx, (idx, fname, level, code, note) in enumerate(details, 1):
             icon = _STATUS_ICON.get(code, "•")
             lv = " Lv%d" % level if level else ""
             text = _STATUS_TEXT.get(code, code)
             if note:
                 text = note if code == "success" else "%s（%s）" % (text, note)
-            lines.append("   %s [%d/%d] %s%s —— %s" % (icon, idx, follow, fname, lv, text))
+            lines.append(_IND + "%s [%d/%d] %s%s —— %s" % (icon, new_idx, follow, fname, lv, text))
 
         lines.append("")
 
@@ -630,13 +631,17 @@ def main():
             total_summary.append((name, bduss, None, {"error": str(e)}))
             continue
 
-        # 确定用户名：优先读环境变量备注（持久化昵称），其次调接口兜底
+        # 确定用户名：优先读环境变量备注（持久化昵称），其次调接口兜底，再退化为账号尾号
         nickname = get_remark(name)
         if not nickname:
             s = requests.Session()
             s.headers.update(HEADERS)
             s.cookies.set("BDUSS", bduss)
             nickname = get_nickname(s, bduss) or ""
+        if not nickname:
+            # 尾号：Ocn_BaiDuCookie__0 -> 账号0，便于多账号时区分
+            suffix = name.rsplit("__", 1)[-1]
+            nickname = "账号%s" % suffix if suffix.isdigit() else name
         stats["nickname"] = nickname
         total_summary.append((name, bduss, nickname, stats))
 
