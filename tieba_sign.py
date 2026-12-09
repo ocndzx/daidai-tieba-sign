@@ -382,7 +382,7 @@ class TiebaSigner:
             elif code == "160002":
                 stats["already"] += 1
                 stats["details"].append((idx, name, level, "already", ""))
-                log("  ☑️  [%d/%d] %s —— 今日已签" % (idx, total, name))
+                log("  ✅  [%d/%d] %s —— 今日已签" % (idx, total, name))
             elif code == "340006":
                 stats["skipped"] += 1
                 stats["details"].append((idx, name, level, "skip", ""))
@@ -415,7 +415,7 @@ class TiebaSigner:
                     elif code2 == "160002":
                         stats["already"] += 1
                         stats["details"].append((idx, name, level, "already", ""))
-                        log("  ☑️  [%d/%d] %s —— 今日已签" % (idx, total, name))
+                        log("  ✅  [%d/%d] %s —— 今日已签" % (idx, total, name))
                         ok = True
                         break
                     last_retry = retry
@@ -451,7 +451,7 @@ _IND = "\u3000"  # 全角空格缩进（任何通知渠道都不会被吃掉，�
 
 _STATUS_ICON = {
     "success": "✅",
-    "already": "☑️",
+    "already": "✅",
     "skip": "⏭️",
     "failed": "❌",
 }
@@ -483,8 +483,7 @@ def build_report(total_summary):
     else:
         title = "✅ 贴吧签到完成 · %d/%d 账号正常" % (normal, normal + abnormal)
 
-    lines.append(title)
-    lines.append("")
+    # 标题只进标题栏（push 时单独传），正文不再重复，避免钉钉等渠道重复显示
 
     # 全局合计
     g_follow = g_success = g_already = g_failed = g_skip = 0
@@ -493,7 +492,7 @@ def build_report(total_summary):
         lines.append(_SEP)
 
         if not stats or stats.get("error"):
-            lines.append("👤 %s （%s）" % (nick or "账号", name))
+            lines.append("👤 %s" % (nick or "账号"))
             lines.append(_IND + "⚠️ 账号处理失败：%s" % stats.get("error", "未知"))
             lines.append("")
             continue
@@ -511,12 +510,12 @@ def build_report(total_summary):
         g_skip += skipped
 
         # 账号档案
-        lines.append("👤 %s （%s）" % (nick or "账号", name))
+        lines.append("👤 %s" % (nick or "账号"))
         stat_parts = ["关注 %d 吧" % follow]
         if success:
             stat_parts.append("✅ 新签 %d" % success)
         if already:
-            stat_parts.append("☑️ 已签 %d" % already)
+            stat_parts.append("✅ 已签 %d" % already)
         if skipped:
             stat_parts.append("⏭️ 屏蔽 %d" % skipped)
         if failed:
@@ -536,14 +535,26 @@ def build_report(total_summary):
             lines.append("")
 
         # 逐吧明细（按等级从高到低排序，重新连续编号）
+        # 状态用短词 + 图标前置，避免手机端窄屏折行：
+        #   ✅ [1/8] 远景论坛 Lv12 已签
         details = sorted(stats.get("details", []), key=lambda d: -d[2])
         for new_idx, (idx, fname, level, code, note) in enumerate(details, 1):
             icon = _STATUS_ICON.get(code, "•")
             lv = " Lv%d" % level if level else ""
-            text = _STATUS_TEXT.get(code, code)
+            # 短状态词：成功→"✓" 已签→"已签" 屏蔽→"跳过" 失败→"失败"
+            if code == "success":
+                state = "✓"
+            elif code == "already":
+                state = "已签"
+            elif code == "skip":
+                state = "跳过"
+            elif code == "failed":
+                state = "失败"
+            else:
+                state = _STATUS_TEXT.get(code, code)
             if note:
-                text = note if code == "success" else "%s（%s）" % (text, note)
-            lines.append(_IND + "%s [%d/%d] %s%s —— %s" % (icon, new_idx, follow, fname, lv, text))
+                state = state + "·" + note
+            lines.append(_IND + "%s [%d/%d] %s%s %s" % (icon, new_idx, follow, fname, lv, state))
 
         lines.append("")
 
@@ -639,9 +650,12 @@ def main():
             s.cookies.set("BDUSS", bduss)
             nickname = get_nickname(s, bduss) or ""
         if not nickname:
-            # 尾号：Ocn_BaiDuCookie__0 -> 账号0，便于多账号时区分
+            # 尾号：Ocn_BaiDuCookie__0 -> 账号1，便于多账号时区分
             suffix = name.rsplit("__", 1)[-1]
-            nickname = "账号%s" % suffix if suffix.isdigit() else name
+            if suffix.isdigit():
+                nickname = "账号%d" % (int(suffix) + 1)
+            else:
+                nickname = name
         stats["nickname"] = nickname
         total_summary.append((name, bduss, nickname, stats))
 
