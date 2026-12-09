@@ -447,11 +447,11 @@ def scan_accounts():
 # 报告构造
 # ---------------------------------------------------------------------------
 _SEP = "━" * 22
-_IND = "\u3000"  # 全角空格缩进（任何通知渠道都不会被吃掉，视觉上等于 1 个全角字符宽）
+_IND = "   "  # 三个半角空格缩进
 
 _STATUS_ICON = {
     "success": "✅",
-    "already": "✅",
+    "already": "☑️",
     "skip": "⏭️",
     "failed": "❌",
 }
@@ -483,7 +483,7 @@ def build_report(total_summary):
     else:
         title = "✅ 贴吧签到完成 · %d/%d 账号正常" % (normal, normal + abnormal)
 
-    # 标题只进标题栏（push 时单独传），正文不再重复，避免钉钉等渠道重复显示
+    # 标题只进标题栏（push 时单独传），正文不再重复
 
     # 全局合计
     g_follow = g_success = g_already = g_failed = g_skip = 0
@@ -492,7 +492,7 @@ def build_report(total_summary):
         lines.append(_SEP)
 
         if not stats or stats.get("error"):
-            lines.append("👤 %s" % (nick or "账号"))
+            lines.append("👤 %s （%s）" % (nick or "账号", name))
             lines.append(_IND + "⚠️ 账号处理失败：%s" % stats.get("error", "未知"))
             lines.append("")
             continue
@@ -510,12 +510,12 @@ def build_report(total_summary):
         g_skip += skipped
 
         # 账号档案
-        lines.append("👤 %s" % (nick or "账号"))
+        lines.append("👤 %s （%s）" % (nick or "账号", name))
         stat_parts = ["关注 %d 吧" % follow]
         if success:
             stat_parts.append("✅ 新签 %d" % success)
         if already:
-            stat_parts.append("✅ 已签 %d" % already)
+            stat_parts.append("☑️ 已签 %d" % already)
         if skipped:
             stat_parts.append("⏭️ 屏蔽 %d" % skipped)
         if failed:
@@ -535,26 +535,14 @@ def build_report(total_summary):
             lines.append("")
 
         # 逐吧明细（按等级从高到低排序，重新连续编号）
-        # 状态用短词 + 图标前置，避免手机端窄屏折行：
-        #   ✅ [1/8] 远景论坛 Lv12 已签
         details = sorted(stats.get("details", []), key=lambda d: -d[2])
         for new_idx, (idx, fname, level, code, note) in enumerate(details, 1):
             icon = _STATUS_ICON.get(code, "•")
             lv = " Lv%d" % level if level else ""
-            # 短状态词：成功→"✓" 已签→"已签" 屏蔽→"跳过" 失败→"失败"
-            if code == "success":
-                state = "✓"
-            elif code == "already":
-                state = "已签"
-            elif code == "skip":
-                state = "跳过"
-            elif code == "failed":
-                state = "失败"
-            else:
-                state = _STATUS_TEXT.get(code, code)
+            text = _STATUS_TEXT.get(code, code)
             if note:
-                state = state + "·" + note
-            lines.append(_IND + "%s [%d/%d] %s%s %s" % (icon, new_idx, follow, fname, lv, state))
+                text = note if code == "success" else "%s（%s）" % (text, note)
+            lines.append(_IND + "%s [%d/%d] %s%s —— %s" % (icon, new_idx, follow, fname, lv, text))
 
         lines.append("")
 
