@@ -1,6 +1,6 @@
 # 呆呆面板 · 百度贴吧自动签到脚本
 
-一个专为 **[呆呆面板 (Daidai Panel)](https://github.com/xlh001/daidai-panel)** 设计的百度贴吧自动签到脚本，单文件、低占用、跑完即退。
+一个专为 **[呆呆面板 (Daidai Panel)](https://github.com/linzixuanzz/daidai-panel)** 设计的百度贴吧自动签到脚本，单文件、低占用、跑完即退。
 
 ## ✨ 功能特性
 
